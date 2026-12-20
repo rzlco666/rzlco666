@@ -5,13 +5,19 @@ Reads the user's public GitHub events (merged/opened PRs and published
 releases), keeps the 5 most recent, and rewrites the content between the
 <!--START_SECTION:activity--> and <!--END_SECTION:activity--> markers.
 
+Events are requested with per_page=100 and paginated up to GitHub's public
+events limit (300 events / 30 days) until 5 qualifying items are found or
+pages end, so PR/release events are not missed when earlier pages are
+filled with PushEvents or other types.
+
 Auth: GITHUB_TOKEN env var (in GitHub Actions this is the built-in token,
 no extra secret needed). Without a token the unauthenticated rate limit
 (60 requests/hour) applies — enough for a manual test run.
 
 Usage: python3 scripts/update-activity.py   (run from the repo root)
-Exit 0 when the file was updated or was already up to date; exit 1 on
-error (no events found, markers missing, API failure).
+Exit 0 when the file was updated, was already up to date, or no qualifying
+public activity items were found (README left unchanged). Exit 1 on error
+(markers missing, API/network failure).
 """
 
 import json
@@ -31,10 +37,12 @@ README = os.path.join(REPO_ROOT, "README.md")
 START = "<!--START_SECTION:activity-->"
 END = "<!--END_SECTION:activity-->"
 MAX_ITEMS = 5
+PER_PAGE = 100
+# GitHub's user events API returns at most 300 events from the last 30 days.
+MAX_EVENT_PAGES = 3
 
 
-def fetch_events(token):
-    url = f"https://api.github.com/users/{USERNAME}/events/public?per_page=30"
+def _request_json(url, token):
     req = urllib.request.Request(
         url,
         headers={
@@ -46,6 +54,25 @@ def fetch_events(token):
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.load(resp)
+
+
+def fetch_events(token):
+    """Fetch public events, paging until MAX_ITEMS qualify or pages end."""
+    events = []
+    for page in range(1, MAX_EVENT_PAGES + 1):
+        url = (
+            f"https://api.github.com/users/{USERNAME}/events/public"
+            f"?per_page={PER_PAGE}&page={page}"
+        )
+        page_events = _request_json(url, token)
+        if not page_events:
+            break
+        events.extend(page_events)
+        if len(build_items(events)) >= MAX_ITEMS:
+            break
+        if len(page_events) < PER_PAGE:
+            break
+    return events
 
 
 # WIB (Asia/Jakarta, UTC+7) — README dates use WIB throughout. Prefer the
@@ -129,8 +156,8 @@ def main():
         return 1
     items = build_items(events)
     if not items:
-        print("no activity items found; leaving README unchanged", file=sys.stderr)
-        return 1
+        print("no activity items found; leaving README unchanged")
+        return 0
     lines = [f"{i}. {text}" for i, text in enumerate(items, 1)]
     new_block = START + "\n" + "\n".join(lines) + "\n" + END
     with open(README, encoding="utf-8") as f:
